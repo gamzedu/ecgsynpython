@@ -606,7 +606,7 @@ from scipy.fft import ifft
 
 
 r'''
-Implémentation de abpsyn —— courbe de pression artérielle invasive synthétique
+Implémentation de abpsyn courbe de pression artérielle invasive synthétique
 (ABP, « arterial blood pressure », comme celle d'un cathéter artériel radial en réanimation)
 Écrit sur le modèle de ecgsyn :
 
