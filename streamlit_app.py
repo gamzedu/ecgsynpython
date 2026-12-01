@@ -596,7 +596,7 @@ if __name__ == "__main__":
     
     
     
-'''code du spo2
+'''code du spo2'''
 
 import math
 import numpy as np
@@ -604,8 +604,7 @@ import matplotlib.pyplot as plt
 from scipy import signal
 from scipy.fft import ifft
 
-
-r'''
+'''
 Implémentation de abpsyn courbe de pression artérielle invasive synthétique
 (ABP, « arterial blood pressure », comme celle d'un cathéter artériel radial en réanimation)
 Écrit sur le modèle de ecgsyn :
