@@ -1,151 +1,1219 @@
-import streamlit as st
-import pandas as pd
 import math
-from pathlib import Path
+import streamlit as st
+from matplotlib.figure import Figure
+import numpy as np
+from scipy.fft import ifft
+from scipy import signal
+import scipy.integrate as integrate
 
-# Set the title and favicon that appear in the Browser's tab bar.
-st.set_page_config(
-    page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
-)
+J = 1j
 
-# -----------------------------------------------------------------------------
-# Declare some useful functions.
+# ======================================================================
+# PRESETS CLINIQUES
+# ======================================================================
+# Chaque onde = (nom, ti [degrés], ai, bi), comme les listes ti/ai/bi d'ecgsyn.
+# Repère : l'amplitude réelle d'une onde dans le modèle est ~ ai * bi^2
+# (R = 30 * 0.1^2 = 0.30 ; T = 0.75 * 0.4^2 = 0.12 ; Q = -5 * 0.1^2 = -0.05).
+#
+# kind = "sinus" : rythme organisé, généré par ecgsyn (modèle dynamique PQRST)
+# kind = "vf"    : fibrillation ventriculaire, pas de QRS -> généré par vfsyn
+#
+# Paramètres propres aux troubles du rythme :
+#   rrjitter : irrégularité battement par battement des intervalles RR (fraction de RR)
+#   fwave    : amplitude (mV) des ondes fibrillatoires. En FA : ondes f sur la ligne de base.
+#              En FV : amplitude de toute la courbe (grosses mailles ~0.6 mV, fines ~0.15 mV).
 
-@st.cache_data
-def get_gdp_data():
-    """Grab GDP data from a CSV file.
-
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
-    """
-
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
-    raw_gdp_df = pd.read_csv(DATA_FILENAME)
-
-    MIN_YEAR = 1960
-    MAX_YEAR = 2022
-
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
-    gdp_df = raw_gdp_df.melt(
-        ['Country Code'],
-        [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
-        'Year',
-        'GDP',
-    )
-
-    # Convert years from string to integers
-    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
-
-    return gdp_df
-
-gdp_df = get_gdp_data()
-
-# -----------------------------------------------------------------------------
-# Draw the actual page
-
-# Set the title that appears at the top of the page.
-'''
-# :earth_americas: GDP dashboard
-
-Browse GDP data from the [World Bank Open Data](https://data.worldbank.org/) website. As you'll
-notice, the data only goes to 2022 right now, and datapoints for certain years are often missing.
-But it's otherwise a great (and did I mention _free_?) source of data.
-'''
-
-# Add some spacing
-''
-''
-
-min_value = gdp_df['Year'].min()
-max_value = gdp_df['Year'].max()
-
-from_year, to_year = st.slider(
-    'Which years are you interested in?',
-    min_value=min_value,
-    max_value=max_value,
-    value=[min_value, max_value])
-
-countries = gdp_df['Country Code'].unique()
-
-if not len(countries):
-    st.warning("Select at least one country")
-
-selected_countries = st.multiselect(
-    'Which countries would you like to view?',
-    countries,
-    ['DEU', 'FRA', 'GBR', 'BRA', 'MEX', 'JPN'])
-
-''
-''
-''
-
-# Filter the data
-filtered_gdp_df = gdp_df[
-    (gdp_df['Country Code'].isin(selected_countries))
-    & (gdp_df['Year'] <= to_year)
-    & (from_year <= gdp_df['Year'])
+HEALTHY_WAVES = [
+    ("P", -70, 1.2, 0.25),
+    ("Q", -15, -5.0, 0.10),
+    ("R", 0, 30.0, 0.10),
+    ("S", 15, -7.5, 0.10),
+    ("T", 100, 0.75, 0.40),
 ]
 
-st.header('GDP over time', divider='gray')
+# Valeurs par défaut d'un preset (= cœur sain) ; chaque preset ne liste que ses écarts
+PRESET_BASE = dict(kind="sinus", hrmean=70, hrstd=1.0, lfhfratio=0.6,
+                   rrjitter=0.0, fwave=0.0, anoise=0.0, waves=HEALTHY_WAVES)
 
-''
+PRESETS = {
+    "Healthy heart": dict(),
 
-st.line_chart(
-    filtered_gdp_df,
-    x='Year',
-    y='GDP',
-    color='Country Code',
-)
+    # Pas d'onde P (activité auriculaire désorganisée), RR "irrégulièrement irrégulier",
+    # ondes f (4-8 Hz) sur la ligne de base, fréquence ventriculaire souvent rapide.
+    "Atrial fibrillation": dict(
+        hrmean=110, hrstd=2.0, rrjitter=0.22, fwave=0.06,
+        waves=[("P", -70, 0.0, 0.25)] + HEALTHY_WAVES[1:]),
 
-''
-''
+    # Plus aucun QRS ni onde T : oscillations chaotiques 3-7 Hz d'amplitude variable.
+    "Ventricular fibrillation": dict(
+        kind="vf", rrjitter=0.30, fwave=0.6, waves=[]),
+
+    # Tachycardie sinusale : rythme rapide et très régulier, repos P-T raccourci
+    # (le modèle comprime déjà les ondes avec la fréquence).
+    "Tachycardia": dict(
+        hrmean=150, hrstd=0.5, lfhfratio=0.3),
+
+    # Infarctus avec sus-décalage du segment ST (STEMI) : onde Q pathologique profonde
+    # et large, R diminuée, segment ST surélevé en dôme englobant l'onde T.
+    "Myocardial infarction (STEMI)": dict(
+        hrmean=85, hrstd=1.5,
+        waves=[("P", -70, 1.2, 0.25),
+               ("Q", -15, -8.0, 0.12),
+               ("R", 0, 26.0, 0.10),
+               ("S", 15, -3.0, 0.10),
+               ("T", 100, 0.9, 0.40),
+               ("ST", 45, 0.7, 0.30)]),
+
+    # AVC : ondes T « cérébrales » (profondes, larges, inversées), QT allongé,
+    # onde U, bradycardie sinusale avec variabilité élevée.
+    "Stroke (AVC)": dict(
+        hrmean=58, hrstd=2.5, lfhfratio=0.8,
+        waves=[("P", -70, 1.2, 0.25),
+               ("Q", -15, -5.0, 0.10),
+               ("R", 0, 30.0, 0.10),
+               ("S", 15, -7.5, 0.10),
+               ("T", 118, -0.9, 0.40),
+               ("U", 165, 0.6, 0.25)]),
+}
+
+DEFAULT_PRESET = "Healthy heart"
+DEFAULT_WAVE_NAMES = ["P", "Q", "R", "S", "T", "U", "V", "W"]
 
 
-first_year = gdp_df[gdp_df['Year'] == from_year]
-last_year = gdp_df[gdp_df['Year'] == to_year]
+def preset_params(name):
+    '''Paramètres complets d'un preset : PRESET_BASE (cœur sain) + écarts du preset'''
+    if name not in PRESETS:
+        raise ValueError(f"preset inconnu : {name!r}. Choix : {list(PRESETS)}")
+    return {**PRESET_BASE, **PRESETS[name]}
 
-st.header(f'GDP in {to_year}', divider='gray')
 
-''
+def ecg_from_preset(name, sfecg=256, duration=10, sfint=512, **overrides):
+    '''
+    Génère l'ECG d'un preset. Les arguments explicites (hrmean=..., fwave=...) l'emportent.
+    ex. s, peaks = ecg_from_preset("Atrial fibrillation", duration=8)
+    '''
+    p = preset_params(name)
+    p.update(overrides)
+    if p["kind"] == "vf":
+        s = vfsyn(sfecg, duration + 1, p["fwave"], irregularity=p["rrjitter"],
+                  anoise=p["anoise"])
+        return s, -np.ones(len(s))
+    ti = [w[1] for w in p["waves"]]
+    ai = [w[2] for w in p["waves"]]
+    bi = [w[3] for w in p["waves"]]
+    return ecgsyn(sfecg, calc_N(p["hrmean"], duration), p["anoise"], p["hrmean"],
+                  p["hrstd"], p["lfhfratio"], sfint, ti, ai, bi,
+                  rrjitter=p["rrjitter"], fwave=p["fwave"])
 
-cols = st.columns(4)
 
-for i, country in enumerate(selected_countries):
-    col = cols[i % len(cols)]
+# ======================================================================
+# FIBRILLATION (ondes f de la FA, courbe de la FV)
+# ======================================================================
 
-    with col:
-        first_gdp = first_year[first_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-        last_gdp = last_year[last_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
+def _lowpass_noise(n, fs, fc, rng, burn_s=4.0):
+    '''Bruit gaussien passe-bas (coupure fc, Hz), d'écart-type 1 (transitoire du filtre jeté)'''
+    nb = int(burn_s * fs)
+    sos = signal.butter(2, fc, btype="low", fs=fs, output="sos")
+    x = signal.sosfilt(sos, rng.standard_normal(n + nb))[nb:]
+    return x / (np.std(x) + 1e-12)
 
-        if math.isnan(first_gdp):
-            growth = 'n/a'
-            delta_color = 'off'
+
+def fibrillation_signal(n, fs, freq=6.0, irregularity=0.25, rng=None):
+    '''
+    Oscillation chaotique normalisée dans [-1, 1] :
+    fréquence instantanée qui dérive autour de 'freq' (Hz), forme non sinusoïdale
+    (harmoniques 2 et 3) et enveloppe d'amplitude irrégulière.
+    '''
+    if rng is None:
+        rng = np.random.default_rng(np.random.randint(2**31))
+    f = freq * (1 + irregularity * _lowpass_noise(n, fs, 0.8, rng))
+    f = np.clip(f, 0.3 * freq, 2.0 * freq)
+    phase = 2 * np.pi * np.cumsum(f) / fs + 2 * np.pi * rng.random()
+    x = np.sin(phase) + 0.4 * np.sin(2 * phase + 1.3) + 0.2 * np.sin(3 * phase + 0.4)
+    env = np.clip(1 + 0.5 * _lowpass_noise(n, fs, 0.5, rng), 0.25, None)
+    x = env * x
+    return x / np.max(np.abs(x))
+
+
+def vfsyn(sfecg=256, duration=6, amp=0.6, freq=5.0, irregularity=0.3, anoise=0):
+    '''
+    Fibrillation ventriculaire : aucun complexe QRS, oscillations désorganisées
+    de 3 à 7 Hz. amp = amplitude (mV) : ~0.6 grosses mailles, ~0.15 fines mailles.
+    '''
+    n = int(duration * sfecg)
+    s = amp * fibrillation_signal(n, sfecg, freq, irregularity)
+    return s + anoise * (2 * np.random.rand(n) - 1)
+
+
+'''
+ecgsyn implementation
+function [s, ipeaks] = ecgsyn(sfecg,N,Anoise,hrmean,hrstd,lfhfratio,sfint,ti,ai,bi)
+sfecg: sampling freq ecg
+N: heart beat number
+anoise: additive noise
+hrmean
+hrstd
+lfhfratio: LF/HF ratio
+sfint: internal sampling frequency
+ti: angles of extremea [-70 -15 0 15 100] degrees
+ai = z-position of extrema [1.2 -5 30 -7.5 0.75]
+bi = Gaussian width of peaks [0.25 0.1 0.1 0.1 0.4]
+rrjitter: (ajout) irrégularité RR battement par battement, fraction de RR (FA : ~0.2)
+fwave: (ajout) amplitude (mV) des ondes fibrillatoires ajoutées à la ligne de base
+fwave_freq: (ajout) fréquence centrale des ondes f (Hz)
+
+====================================================================
+Original copyrights:
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program; if not, write to the Free Software
+Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+
+ecgsyn.m and its dependents are freely availble from Physionet -
+http://www.physionet.org/ - please report any bugs to the authors above.
+====================================================================
+'''
+def ecgsyn(sfecg=256,
+           N=256,
+           anoise=0,
+           hrmean=60,
+           hrstd=1,
+           lfhfratio=0.6,
+           sfint=512,
+           ti=[-70, -15, 0, 15, 100],
+           ai=[1.2, -5, 30, -7.5, 0.75], # PQRST
+           bi=[0.25, 0.1, 0.1, 0.1, 0.4], # PQRST
+           rrjitter=0.0,
+           fwave=0.0,
+           fwave_freq=6.0
+           ):
+
+    # rr: rr process
+    # sfint: Internal sampling frequency[Hertz]
+    # Order of extrema: [P Q R S T]
+    # ti = angles of extrema[radians]
+    # ai = z - position of extrema
+    # bi = Gaussian width of peaks
+
+    # adjust extrema parameters for mean heart rate
+    hrfact = math.sqrt(hrmean / 60)
+    hrfact2 = math.sqrt(hrfact)
+    bi = [b*hrfact for b in bi]
+
+    ti = [tii*np.pi/180 for tii in ti]
+    # Convert angular positions to radians
+
+    # Preserve original ECGSYN scaling for PQRST,
+    # while supporting additional waves.
+    if len(ti) >= 5:
+
+        ti = ti.copy()
+
+        ti[0] *= hrfact2
+        ti[1] *= hrfact
+        ti[3] *= hrfact
+        ti[4] *= hrfact2
+
+    # check that sfint is an integer multiple of sfecg
+    q = np.round(sfint/sfecg)
+    qd = sfint//sfecg
+    if not q == qd:
+        print('sfint must be integer multiple of sfecg')
+        return
+
+    # define frequency parameters for rr process
+    # flo and fhi correspond to the Mayer waves and ressp.PIratory rate respectively
+    flo = 0.1
+    fhi = 0.25
+    flostd = 0.01
+    fhistd = 0.01
+
+    # calculate time scales for rr and total output
+    sampfreqrr = 1
+    trr = 1 / sampfreqrr
+    tstep = 1 / sfecg
+    rrmean = (60 / hrmean)
+    Nrr = 2 ** (math.ceil(np.log2(N * rrmean / trr)))
+
+    # compute rr process
+    rr0 = rrprocess(flo, fhi, flostd, fhistd, lfhfratio, hrmean, hrstd, sampfreqrr, Nrr)
+
+    # upsample rr time series from 1 Hz to sfint Hz
+    idx = np.arange(0.0, len(rr0), 1.0)
+    idx_interp = np.arange(0.0, len(rr0), 1/sfint)
+    rr = np.interp(idx_interp, idx, rr0)
+
+    # make the rr n time series
+    dt = 1 / sfint
+    rrn = np.zeros(len(rr))
+    tecg = 0
+
+    i = 0
+    while i < len(rr):
+        rr_beat = rr[i]
+        if rrjitter > 0:
+            # intervalle RR irrégulier battement par battement (ex. fibrillation atriale)
+            rr_beat = max(rr_beat * (1 + rrjitter * np.random.randn()), 0.2)
+        tecg += rr_beat
+        ip = int(np.round(tecg / dt))-1
+        for ii in np.arange(i, ip):
+            if ii >= len(rr):
+                break
+            rrn[ii] = rr_beat
+        i = ip
+    Nt = len(rr)-1
+
+    x0 = [1, 0, 0.04]
+    Tspan = np.arange(0, (Nt)*dt, dt)
+
+    '''ode with dop853'''
+    # solver = integrate.ode(desrivecgsyn)
+    # solver.set_integrator('dop853')
+    # solver.set_f_params([], rrn, sfint, ti, ai, bi)
+    # t0 = 0.0
+    # solver.set_initial_value(x0, t0)
+    # X0 = np.empty((len(Tspan), 3))
+    # X0[0] = x0
+    # k = 1
+    # while solver.successful() and solver.t < (Nt-1)*dt:
+    #     solver.integrate(Tspan[k])
+    #     X0[k] = solver.y
+    #     k += 1
+
+    X0 = integrate.odeint(desrivecgsyn, x0, Tspan, args=([], rrn, sfint, ti, ai, bi))
+
+    # downsample to required sfecg
+    X = X0[::int(q)]
+
+    # extract R - peaks times
+
+    ipeaks = detectpeaks(X, ti, sfecg, ai)
+
+    # Scale signal to line between - 0.4 and 1.2 mV
+    z = [xx[2] for xx in X]
+    zmin = np.min(z)
+    zmax = np.max(z)
+    zrange = zmax - zmin
+    z = (z - zmin) * (1.6) / zrange - 0.4
+
+    # ondes fibrillatoires (FA) : ajoutées après la mise à l'échelle, donc en mV réels
+    if fwave > 0:
+        z = z + fwave * fibrillation_signal(len(z), sfecg, fwave_freq, 0.3)
+
+    # include additive uniformly distributed measurement noise
+    eta = 2 * np.random.rand(len(z)) - 1
+    s = z + anoise * eta
+
+    return (s, ipeaks)
+
+def rrprocess(flo, fhi, flostd, fhistd, lfhfratio, hrmean, hrstd, sfrr, n):
+    w1 = 2*np.pi*flo
+    w2 = 2*np.pi*fhi
+    c1 = 2*np.pi*flostd
+    c2 = 2*np.pi*fhistd
+    sig2 = 1
+    sig1 = lfhfratio
+    rrmean = 60/hrmean
+    rrstd = 60*hrstd/(hrmean*hrmean)
+
+    df = sfrr/n
+    w = np.arange(0, n)*2*np.pi*df
+    dw1 = w-w1
+    dw2 = w-w2
+
+    Hw1 = sig1*np.exp(-0.5*(dw1/c1)**2)/np.sqrt(2*np.pi*c1**2)
+    Hw2 = sig2*np.exp(-0.5*(dw2/c2)**2)/np.sqrt(2*np.pi*c2**2)
+    Hw = Hw1 + Hw2
+    Hw0 = []
+    for h in Hw[0:n//2]:
+        Hw0.append(h)
+    for h in Hw[n//2-1::-1]:
+        Hw0.append(h)
+    Sw = [sfrr/2*np.sqrt(h) for h in Hw0]
+
+    ph0 = 2*np.pi*np.random.rand(n//2-1)
+    ph = []
+    ph.append(0)
+    for v in ph0:
+        ph.append(v)
+    ph.append(0)
+    for v in ph0[::-1]:
+        ph.append(-v)
+    SwC = [Sw[m]*np.exp(J*ph[m]) for m in range(len(Sw))]
+    x = (1/n)*np.real(ifft(SwC))
+
+    xstd = np.std(x)
+
+    ratio = rrstd/xstd
+
+    rr = rrmean + x*ratio
+
+    return rr
+
+def detectpeaks(X, thetap, sfecg, ai):
+    N = len(X)
+    n_peaks = len(thetap)
+
+    detected = -1 * np.ones(N)
+
+    theta = np.array([
+        np.arctan2(X[m][1], X[m][0])
+        for m in range(N)
+    ])
+
+    ind0 = -1 * np.ones(N)
+
+    # Associate angular positions with waveform peaks
+    for i in range(N - 1):
+        for j in range(n_peaks):
+
+            target = thetap[j]
+
+            if theta[i] <= target <= theta[i + 1]:
+                if abs(target - theta[i]) < abs(theta[i + 1] - target):
+                    ind0[i] = j
+                else:
+                    ind0[i + 1] = j
+
+    d = max(2, int(np.ceil(sfecg / 64)))
+
+    z = np.array([xx[2] for xx in X])
+
+    # Find the local extremum corresponding to each wave
+    for i in range(n_peaks):
+
+        # onde absente (ex. onde P en fibrillation atriale) : rien à marquer
+        if abs(ai[i]) < 0.05:
+            continue
+
+        indices = np.where(ind0 == i)[0]
+
+        for idx in indices:
+
+            start = max(0, idx - d)
+            end = min(N, idx + d + 1)
+
+            segment = z[start:end]
+
+            # Positive amplitude -> maximum
+            # Negative amplitude -> minimum
+            if ai[i] >= 0:
+                peak_idx = start + np.argmax(segment)
+            else:
+                peak_idx = start + np.argmin(segment)
+
+            detected[peak_idx] = i
+
+    return detected
+
+def desrivecgsyn(y0, t, flag, rr, sfint, ti, ai, bi):
+# def desrivecgsyn(t, y0, flag, rr, sfint, ti, ai, bi):
+    # function dxdt = derivsecgsyn(t, x, flag, rr, sfint, ti, ai, bi)
+    # dxdt = derivsecgsyn(t, x, flag, rr, sampfreq, ti, ai, bi)
+    # ODE file for generating the synthetic ECG
+    # This file provides dxdt = F(t, x) taking input paramters:
+    # rr: rr process
+    # sfint: Internal sampling frequency[Hertz]
+    # Order of extrema: [P Q R S T]
+    # ti = angles of extrema[radians]
+    # ai = z - position of extrema
+    # bi = Gaussian width of peaks
+
+    # Copyright(c) 2003 by Patrick McSharry & Gari Clifford, All Rights Reserved
+    # See IEEE Transactions On Biomedical Engineering, 50(3), 289 - 294, March 2003.
+    # Contact P.McSharry(patrick AT mcsharry DOT net) or % G.D.Clifford(gari AT mit DOT edu)
+
+    xi = np.cos(ti)
+    yi = np.sin(ti)
+    ta = np.arctan2(y0[1], y0[0])
+    r0 = 1
+    a0 = 1.0 - np.sqrt(y0[0] ** 2 + y0[1]**2 ) / r0
+    ip = int(np.floor(t * sfint))
+    ip = np.clip(ip, 0, len(rr)-1)
+    w0 = 2 * np.pi / rr[ip]
+
+    w0 = 2 * np.pi / rr[ip]
+
+    fresp = 0.25
+    zbase = 0.005 * np.sin(2 * np.pi * fresp * t)
+
+    dx1dt = a0 * y0[0] - w0 * y0[1]
+    dx2dt = a0 * y0[1] + w0 * y0[0]
+
+    # dti = np.remainder(ta - ti, 2 * np.pi)
+    #dti = [ta-tii for tii in ti]
+    dti = np.arctan2(
+    np.sin(ta - np.asarray(ti)),
+    np.cos(ta - np.asarray(ti)))
+    for m in range(len(dti)):
+        if dti[m] >= 0:
+            dti[m] = np.remainder(dti[m], 2*np.pi)
         else:
-            growth = f'{last_gdp / first_gdp:,.2f}x'
-            delta_color = 'normal'
+            dti[m] = -np.remainder(-dti[m],2*np.pi)
 
-        st.metric(
-            label=f'{country} GDP',
-            value=f'{last_gdp:,.0f}B',
-            delta=growth,
-            delta_color=delta_color
+    dx3dt = -np.sum([ai[m]*dti[m]*np.exp(-0.5*(dti[m]/bi[m])**2) for m in range(len(ai))]) - 1.0*(y0[2]-zbase)
+
+    return [dx1dt, dx2dt, dx3dt]
+
+
+def calc_N(hrmean,time_to_draw):
+    return max(np.ceil(hrmean/60*time_to_draw),3)
+
+
+# ======================================================================
+# APPLICATION STREAMLIT
+# ======================================================================
+
+COLORS = ["#2878B5", "#E69F00", "#D62728", "#2CA02C",
+          "#9467BD", "#17BECF", "#8C564B", "#E377C2"]
+SFECG = 256
+
+
+@st.cache_data(max_entries=100)
+def generate(kind, duration, hrmean, hrstd, lfhfratio, rrjitter, fwave, anoise, waves, seed):
+    """Calcule un ECG (mis en cache ; même graine = même tracé)."""
+    np.random.seed(seed)
+    if kind == "vf":
+        s = vfsyn(SFECG, duration + 1, fwave, irregularity=rrjitter, anoise=anoise)
+        return s, -np.ones(len(s))
+    return ecgsyn(SFECG, calc_N(hrmean, duration), anoise, hrmean, hrstd, lfhfratio,
+                  512, [w[1] for w in waves], [w[2] for w in waves],
+                  [w[3] for w in waves], rrjitter=rrjitter, fwave=fwave)
+
+
+def plot_ecg(s, peaks, waves, duration, title):
+    s = s[:int(duration * SFECG)]
+    peaks = peaks[:len(s)]
+    t = np.arange(len(s)) / SFECG
+
+    fig = Figure(figsize=(14, 4))
+    ax = fig.subplots()
+    ax.plot(t, s, color="#B22222", linewidth=1.2)
+    for i, wave in enumerate(waves):
+        idx = np.where(peaks == i)[0]
+        if len(idx):
+            ax.scatter(t[idx], s[idx], color=COLORS[i], s=28, label=wave[0], zorder=5)
+
+    ymin, ymax = min(-1, s.min() - 0.2), max(2, s.max() + 0.2)
+    ax.set_xlim(0, duration)
+    ax.set_ylim(ymin, ymax)
+
+    # papier ECG
+    ax.set_xticks(np.arange(0, duration + 0.001, 0.2))
+    ax.set_xticks(np.arange(0, duration, 0.04), minor=True)
+    ax.set_yticks(np.arange(np.floor(ymin), ymax, 0.2))
+    ax.set_yticks(np.arange(np.floor(ymin), ymax, 0.04), minor=True)
+    ax.grid(which="major", color="#E6A0A0", linewidth=0.5)
+    ax.grid(which="minor", color="#F5DADA", linewidth=0.2)
+    ax.tick_params(which="both", length=0, labelsize=7)
+
+    ax.set_title(title)
+    ax.set_xlabel("Temps (s)")
+    ax.set_ylabel("Amplitude (mV)")
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(loc="upper right", ncol=4, fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def main():
+    st.set_page_config(page_title="ECG synthétique", layout="wide")
+    st.title("ECG synthétique (ECGSYN)")
+    st.caption("Simulation pédagogique : ne sert pas au diagnostic.")
+
+    if "seed" not in st.session_state:
+        st.session_state.seed = 0
+        st.session_state.version = 0
+
+    with st.sidebar:
+        name = st.selectbox("Profil clinique", list(PRESETS))
+        duration = st.slider("Durée (s)", 1, 10, 5)
+        if st.button("Nouveau tracé"):
+            st.session_state.seed += 1
+        if st.button("Réinitialiser les réglages"):
+            st.session_state.version += 1
+
+        p = preset_params(name)
+        k = f"{name}-{st.session_state.version}"
+
+        def slider(label, vmin, vmax, value, key, step=0.01):
+            return st.slider(label, float(vmin), float(vmax), float(value),
+                             step=float(step), key=f"{k}-{key}")
+
+        hrmean, hrstd, lfhf = p["hrmean"], p["hrstd"], p["lfhfratio"]
+        if p["kind"] == "sinus":
+            hrmean = slider("Fréquence cardiaque (bpm)", 40, 180, hrmean, "hr", 1)
+            hrstd = slider("Variabilité FC", 0, 10, hrstd, "std", 0.1)
+            lfhf = slider("Rapport LF/HF", 0.1, 3, lfhf, "lfhf", 0.1)
+        rrjitter = slider("Irrégularité", 0, 0.4, p["rrjitter"], "jit")
+        fwave = slider("Amplitude fibrillation (mV)", 0, 1, p["fwave"], "fw")
+        anoise = slider("Bruit", 0, 0.5, p["anoise"], "noise")
+
+    waves = []
+    if p["kind"] == "sinus":
+        with st.expander("Éditeur des ondes (position, amplitude, largeur)"):
+            n = int(st.number_input("Nombre d'ondes", 1, 8, len(p["waves"]), key=f"{k}-n"))
+            for i in range(n):
+                if i < len(p["waves"]):
+                    label, ti, ai, bi = p["waves"][i]
+                else:
+                    label, ti, ai, bi = DEFAULT_WAVE_NAMES[i], 60, 2.0, 0.2
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    ti = slider(f"{label} : position (°)", -180, 180, ti, f"ti{i}", 1)
+                with c2:
+                    ai = slider(f"{label} : amplitude", -30, 35, ai, f"ai{i}", 0.05)
+                with c3:
+                    bi = slider(f"{label} : largeur", 0.02, 0.5, bi, f"bi{i}")
+                waves.append((label, ti, ai, bi))
+
+    seed = st.session_state.seed
+    s, peaks = generate(p["kind"], duration, hrmean, hrstd, lfhf, rrjitter,
+                        fwave, anoise, tuple(waves), seed)
+    st.pyplot(plot_ecg(s, peaks, waves, duration, name))
+
+    if st.checkbox("Afficher les courbes de référence de tous les profils"):
+        for other in PRESETS:
+            q = preset_params(other)
+            s, peaks = generate(q["kind"], duration, q["hrmean"], q["hrstd"],
+                                q["lfhfratio"], q["rrjitter"], q["fwave"],
+                                q["anoise"], tuple(q["waves"]), seed)
+            st.pyplot(plot_ecg(s, peaks, q["waves"], duration, other))
+
+
+if __name__ == "__main__":
+    main()
+    
+    
+    
+'''code du spo2
+
+import math
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy import signal
+from scipy.fft import ifft
+
+
+r'''
+Implémentation de abpsyn —— courbe de pression artérielle invasive synthétique
+(ABP, « arterial blood pressure », comme celle d'un cathéter artériel radial en réanimation)
+Écrit sur le modèle de ecgsyn :
+
+function [p, imarks] = abpsyn(sfabp, N, anoise, hrmean, hrstd, lfhfratio, sfint,
+                              sys, dia, lvet, peakfrac, notch, tau, zc, regurg,
+                              ppv, fresp, damping, fn, seed)
+
+Sorties :
+p:        pression artérielle (mmHg), un élément par échantillon
+imarks:   tableau de même longueur que p, qui marque les points clés de chaque battement :
+          0 = pied de l'onde (pression diastolique, début de l'éjection)
+          1 = pic systolique
+          2 = incisure dicrote (fermeture de la valve aortique)
+          3 = onde dicrote (rebond après l'incisure)
+          -1 = point ordinaire
+
+Entrées :
+sfabp:    fréquence d'échantillonnage de la sortie (Hz)
+N:        nombre de battements cardiaques
+anoise:   imprécision biologique (mmHg) : variabilité du volume et de la durée d'éjection
+          battement par battement + dérives lentes de la pression. Ce n'est PAS du bruit
+          électronique : aucun bruit blanc n'est ajouté au signal du capteur.
+hrmean:   fréquence cardiaque moyenne (battements/minute)
+hrstd:    écart-type de la fréquence cardiaque
+lfhfratio:rapport LF/HF de la variabilité cardiaque (voir rrprocess ci-dessus)
+sfint:    fréquence d'échantillonnage interne, multiple entier de sfabp
+sys:      pression systolique visée (mmHg), normale ~120
+dia:      pression diastolique visée (mmHg), normale ~80
+lvet:     durée d'éjection ventriculaire à 60 bpm (s), ~0,33 ; elle varie avec sqrt(RR)
+peakfrac: position du pic de débit dans l'éjection (0~1), ~0,3 en temps normal ;
+          plus grande = montée lente (rétrécissement aortique : « pulsus tardus »)
+notch:    profondeur de l'incisure dicrote (0 = absente)
+tau:      constante de temps de la décroissance diastolique = R*C (s), ~1,5 ;
+          plus petite = artères plus rigides ou vasodilatation
+zc:       impédance caractéristique de l'aorte (rapportée à R), rend la montée plus raide
+regurg:   fuite diastolique (0~1), simule une insuffisance aortique
+ppv:      variation respiratoire de la pression pulsée (%), « Pulse Pressure Variation » ;
+          > 13 % suggère une hypovolémie (patient répondeur au remplissage)
+fresp:    fréquence respiratoire (Hz), 0,2 Hz = 12 cycles/minute
+damping:  coefficient d'amortissement du capteur (ζ), optimal ~0,6~0,7 ;
+          < 0,4 = ligne sous-amortie (systole surestimée), > 1 = ligne sur-amortie
+fn:       fréquence propre du système cathéter + capteur (Hz)
+seed:     graine aléatoire ; une fois fixée, la courbe ne saute pas quand on bouge les curseurs
+preset:   nom d'un preset clinique de PRESETS (« Normal » par défaut) ; les arguments
+          explicites passés à abpsyn l'emportent sur le preset
+
+Principe du modèle (modèle de Windkessel à 3 éléments) :
+
+   débit cardiaque Q(t) ──> [ Zc ] ──┬──> pression P
+                                     │
+                                  [R]  [C]     C dPc/dt = Q - Pc/R
+                                     │         P = Pc + Zc*Q
+                                    ─┴─
+
+   - pendant l'éjection (systole), le ventricule envoie un débit Q > 0 ;
+   - à la fermeture de la valve aortique, un bref reflux crée l'incisure dicrote ;
+   - pendant la diastole, Q = 0 et la pression décroît exponentiellement (constante tau).
+
+Forme d'un battement :
+
+  P |        1 pic systolique
+    |       /\
+    |      /  \  2 incisure
+    |     /    \/\ 3 onde dicrote
+    |    /        \___
+    |   /             \____
+    |__0 pied              \__0 (battement suivant)
+    +------------------------------> t
+       |<-systole->|<-- diastole -->|
+'''
+
+def rrprocess(flo, fhi, flostd, fhistd, lfhfratio, hrmean, hrstd, sfrr, n, rng=None):
+    '''
+    Série RR synthétique (modèle de McSharry et al. 2003, repris de ecgsyn) :
+    spectre = deux gaussiennes (LF ~ 0,1 Hz ondes de Mayer, HF ~ 0,25 Hz respiration),
+    phases aléatoires, retour au temps par FFT inverse.
+    Copie autonome : ce fichier ne dépend plus de ecgsyn.py / main.py.
+    '''
+    if rng is None:
+        rng = np.random.default_rng()
+    w1, w2 = 2 * np.pi * flo, 2 * np.pi * fhi
+    c1, c2 = 2 * np.pi * flostd, 2 * np.pi * fhistd
+    sig2 = 1
+    sig1 = lfhfratio
+    rrmean = 60 / hrmean
+    rrstd = 60 * hrstd / (hrmean * hrmean)
+
+    df = sfrr / n
+    w = np.arange(0, n) * 2 * np.pi * df
+    Hw1 = sig1 * np.exp(-0.5 * ((w - w1) / c1) ** 2) / np.sqrt(2 * np.pi * c1 ** 2)
+    Hw2 = sig2 * np.exp(-0.5 * ((w - w2) / c2) ** 2) / np.sqrt(2 * np.pi * c2 ** 2)
+    Hw = Hw1 + Hw2
+    Hw0 = np.concatenate((Hw[:n // 2], Hw[n // 2 - 1::-1]))     # spectre symétrique
+    Sw = sfrr / 2 * np.sqrt(Hw0)
+
+    ph0 = 2 * np.pi * rng.random(n // 2 - 1)
+    ph = np.concatenate(([0], ph0, [0], -ph0[::-1]))
+    x = np.real(ifft(Sw * np.exp(1j * ph))) / n
+
+    return rrmean + x * (rrstd / np.std(x))
+
+
+def beat_durations(N, hrmean, hrstd, lfhfratio, rng=None):
+    '''
+    Durée (s) de chaque battement, à partir du processus RR (rrprocess, ci-dessus).
+    rrprocess donne une série RR échantillonnée à 1 Hz ; on lit la valeur
+    au moment où commence chaque battement.
+    '''
+    rrmean = 60 / hrmean
+    Nrr = 2 ** max(2, math.ceil(np.log2(N * rrmean * 1.5 + 2)))
+    rr0 = rrprocess(0.1, 0.25, 0.01, 0.01, lfhfratio, hrmean, hrstd, 1, Nrr, rng)
+    T = np.empty(N)
+    t = 0.0
+    for k in range(N):
+        T[k] = np.interp(t, np.arange(Nrr), rr0)
+        t += T[k]
+    return np.clip(T, 0.25, 3.0)
+
+
+def smooth_noise(rng, n, fs, fc, burn_s=8.0):
+    '''
+    Bruit gaussien passe-bas (coupure fc, Hz), d'écart-type 1.
+    Un tirage de 'burn_s' secondes est jeté pour éviter le transitoire du filtre.
+    Utilisé pour les dérives lentes de la pression : variations physiologiques,
+    pas du bruit électronique.
+    '''
+    nb = int(burn_s * fs)
+    sos = signal.butter(2, fc, btype="low", fs=fs, output="sos")
+    x = signal.sosfilt(sos, rng.standard_normal(n + nb))[nb:]
+    return x / (np.std(x) + 1e-12)
+
+
+def local_min(x, i0, i1):
+    '''Premier minimum local de x dans [i0, i1), ou None s'il n'y en a pas'''
+    i0 = max(i0, 1)
+    i1 = min(i1, len(x) - 1)
+    for i in range(i0, i1):
+        if x[i] <= x[i - 1] and x[i] < x[i + 1]:
+            return i
+    return None
+
+
+EJECTION_SHARPNESS = 2.5   # A+B de la forme beta : plus grand = éjection plus resserrée
+
+# ----------------------------------------------------------------------
+# Valeurs par défaut et presets (équivalent des ti/ai/bi par défaut d'ecgsyn)
+# ----------------------------------------------------------------------
+# Paramètres « physiologiques » : ceux qu'un preset peut modifier.
+ABP_DEFAULTS = dict(hrmean=75, hrstd=1.0, lfhfratio=0.6,
+                    sys=120, dia=80,
+                    lvet=0.33, peakfrac=0.17, notch=0.6, tau=2.5, zc=0.03,
+                    regurg=0.0, ppv=5, damping=0.65, fn=20)
+
+# Chaque preset ne liste que ce qui diffère de ABP_DEFAULTS (= « Normal »).
+PRESETS = {
+    "Normal": dict(),
+    # vasoconstriction : pic plus pointu, pente diastolique oblique, incisure haute (Fig. 6.6A)
+    "Hypertension": dict(hrmean=80, sys=170, dia=100, notch=0.5, tau=3.5),
+    # hypovolémie : onde rétrécie et pointue, surface et amplitude diminuées (Fig. 6.6C)
+    "Hypovolemic shock": dict(hrmean=120, sys=85, dia=55, notch=0.3, tau=1.8,
+                              lvet=0.26, peakfrac=0.15, ppv=22),
+    # vasoplégie : pic émoussé, pente diastolique abrupte, incisure basse (Fig. 6.6A)
+    "Septic shock": dict(hrmean=115, sys=90, dia=45, notch=0.1, tau=1.0,
+                         zc=0.02, peakfrac=0.22, ppv=8),
+    "Cardiac tamponade": dict(hrmean=115, sys=100, dia=70, notch=0.3, tau=1.8, ppv=35),
+    # défaillance VG : +dP/dt diminuée, pic arrondi, pression différentielle faible (Fig. 6.6B)
+    "LV failure": dict(hrmean=90, sys=100, dia=75, notch=0.4, tau=2.0,
+                       lvet=0.28, peakfrac=0.22),
+    # obstacle sur l'éjection : montée lente (pulsus tardus)
+    "Aortic stenosis": dict(hrmean=70, sys=105, dia=80, peakfrac=0.35, notch=0.15, lvet=0.38),
+    "Aortic regurgitation": dict(hrmean=80, sys=160, dia=45, peakfrac=0.15, notch=0.1,
+                                 tau=1.5, regurg=0.6),
+    # artères rigides : PAs haute, PAd basse, pas de tamponnement (Fig. 6.7A)
+    "Stiff arteries (elderly)": dict(hrmean=70, sys=165, dia=70, notch=0.2, tau=1.5, zc=0.12),
+    "Bradycardia": dict(hrmean=45, sys=125, dia=70, lvet=0.36),
+    "Tachycardia": dict(hrmean=150, sys=125, dia=75, lvet=0.28),
+    "Underdamped line": dict(damping=0.12, fn=8),
+    "Overdamped line": dict(damping=1.5, fn=8),
+}
+
+
+def get_preset(name):
+    '''Paramètres complets d'un preset : défauts + modifications propres au preset'''
+    if name not in PRESETS:
+        raise ValueError(f"preset inconnu : {name!r}. Choix : {list(PRESETS)}")
+    return {**ABP_DEFAULTS, **PRESETS[name]}
+
+
+def abpsyn(sfabp=250,
+           N=10,
+           anoise=0,
+           hrmean=None,
+           hrstd=None,
+           lfhfratio=None,
+           sfint=1000,
+           sys=None,
+           dia=None,
+           lvet=None,
+           peakfrac=None,
+           notch=None,
+           tau=None,
+           zc=None,
+           regurg=None,
+           ppv=None,
+           fresp=0.2,
+           damping=None,
+           fn=None,
+           seed=None,
+           preset="Normal"):
+    '''
+    Comme ecgsyn, tous les paramètres ont une valeur par défaut. Ordre de priorité :
+        argument explicite  >  preset  >  ABP_DEFAULTS
+    ex. abpsyn(N=8, preset="Septic shock")
+        abpsyn(N=8, preset="Septic shock", sys=100)   # surcharge d'un seul paramètre
+    '''
+    cfg = get_preset(preset)
+    explicit = dict(hrmean=hrmean, hrstd=hrstd, lfhfratio=lfhfratio, sys=sys, dia=dia,
+                    lvet=lvet, peakfrac=peakfrac, notch=notch, tau=tau, zc=zc,
+                    regurg=regurg, ppv=ppv, damping=damping, fn=fn)
+    cfg.update({k: v for k, v in explicit.items() if v is not None})
+    hrmean, hrstd, lfhfratio = cfg["hrmean"], cfg["hrstd"], cfg["lfhfratio"]
+    sys, dia = cfg["sys"], cfg["dia"]
+    lvet, peakfrac, notch, tau, zc = cfg["lvet"], cfg["peakfrac"], cfg["notch"], cfg["tau"], cfg["zc"]
+    regurg, ppv, damping, fn = cfg["regurg"], cfg["ppv"], cfg["damping"], cfg["fn"]
+
+    # vérifier que sfint est un multiple entier de sfabp (comme dans ecgsyn)
+    q = int(round(sfint / sfabp))
+    if q * sfabp != sfint:
+        print('sfint must be integer multiple of sfabp')
+        return
+
+    rng = np.random.default_rng(seed)    # générateur local : pas d'effet de bord global
+    N = int(N)
+    dia = min(dia, sys - 5)     # la diastolique doit rester sous la systolique
+
+    # ---------- 1. Durée de chaque battement ----------
+    T = beat_durations(N, hrmean, hrstd, lfhfratio, rng)
+    starts = np.concatenate(([0.0], np.cumsum(T)[:-1]))
+    Ts = np.minimum(lvet * np.sqrt(T), 0.6 * T)       # durée de la systole
+
+    # Imprécision biologique (anoise, en mmHg) : le cœur n'est jamais parfaitement régulier.
+    # Chaque battement a un volume d'éjection et une durée d'éjection légèrement différents.
+    sv_jit = 1 + 0.010 * anoise * rng.standard_normal(N)
+    Ts = np.minimum(Ts * (1 + 0.006 * anoise * rng.standard_normal(N)), 0.6 * T)
+
+    # ---------- 2. Débit éjecté par le ventricule Q(t) ----------
+    dt = 1 / sfint
+    n = int(np.floor(np.sum(T) * sfint))
+    t = np.arange(n) * dt
+    Q = np.zeros(n)
+
+    # Débit d'éjection en « beta » x^A (1-x)^B : pic en x = peakfrac, départ et fin
+    # à pente nulle (le ventricule accélère le sang progressivement, il ne « claque » pas).
+    pf = float(np.clip(peakfrac, 0.05, 0.95))
+    A, B = pf * EJECTION_SHARPNESS, (1 - pf) * EJECTION_SHARPNESS
+    q_norm = pf ** A * (1 - pf) ** B
+
+    for k in range(N):
+        beat = (t >= starts[k]) & (t < starts[k] + T[k])
+        tb = t[beat] - starts[k]
+        # volume d'éjection modulé par la respiration (origine de la PPV)
+        sv = 1 + (ppv / 200) * np.sin(2 * np.pi * fresp * starts[k])
+
+        qk = np.zeros(len(tb))
+        ej = tb < Ts[k]
+        x = tb[ej] / Ts[k]
+        qk[ej] = x ** A * (1 - x) ** B / q_norm                            # éjection
+        qk -= notch * 0.5 * np.exp(-0.5 * ((tb - Ts[k] - 0.015) / 0.012) ** 2)  # reflux bref -> incisure
+        di = tb >= Ts[k]
+        qk[di] -= regurg * 0.4 * np.exp(-(tb[di] - Ts[k]) / 0.25)          # fuite aortique
+        Q[beat] = sv * sv_jit[k] * qk
+
+    # ---------- 3. Windkessel à 3 éléments ----------
+    # C dPc/dt = Q - Pc/R, résolu exactement pas à pas par un filtre du 1er ordre :
+    # Pc[i] = alpha * Pc[i-1] + R * (1 - alpha) * Q[i]
+    R = 1.0
+    alpha = np.exp(-dt / tau)
+    b_wk, a_wk = [R * (1 - alpha)], [1, -alpha]
+    # Valeur initiale en régime établi : on cherche Pc0 tel que le premier battement,
+    # s'il se répétait, finisse à la même valeur qu'au départ (pas de dérive au début).
+    # Système linéaire : Pc_fin = alpha^L * Pc0 + Pc_fin(départ à 0)  =>  Pc0 = Pc_fin(0) / (1 - alpha^L)
+    L = int(T[0] * sfint)
+    forced = signal.lfilter(b_wk, a_wk, Q[:L])[-1]
+    Pc0 = forced / (1 - alpha ** L)
+    Pc, _ = signal.lfilter(b_wk, a_wk, Q, zi=[alpha * Pc0])
+    P = Pc + zc * Q
+
+    # ---------- 4. Mise à l'échelle vers sys / dia (comme ecgsyn le fait en mV) ----------
+    bidx = (starts * sfint).astype(int)
+    bend = np.append(bidx[1:], n)
+    pmax = np.median([P[i:j].max() for i, j in zip(bidx, bend)])
+    pmin = np.median([P[i:j].min() for i, j in zip(bidx, bend)])
+    P = dia + (P - pmin) * (sys - dia) / (pmax - pmin)
+
+    # Dérives physiologiques lentes (avant le capteur, comme le vrai signal) :
+    #  - ondulation de la pression moyenne (tonus vasomoteur, respiration), < 0,25 Hz
+    #  - micro-irrégularités lisses de la courbe, < 4 Hz (le capteur les filtre de toute façon)
+    if anoise > 0:
+        P = P + 0.5 * anoise * smooth_noise(rng, n, sfint, 0.25) \
+              + 0.12 * anoise * smooth_noise(rng, n, sfint, 4.0, burn_s=1.0)
+
+    # ---------- 5. Réponse du capteur (système masse-ressort du 2e ordre) ----------
+    # H(s) = wn^2 / (s^2 + 2*zeta*wn*s + wn^2)
+    wn = 2 * np.pi * fn
+    bz, az = signal.bilinear([wn ** 2], [1, 2 * damping * wn, wn ** 2], fs=sfint)
+    Pm, _ = signal.lfilter(bz, az, P, zi=signal.lfilter_zi(bz, az) * P[0])
+
+    # ---------- 6. Sous-échantillonnage vers sfabp ----------
+    p = Pm[::q]
+    m = len(p)
+
+    # ---------- 7. Repérage des points clés ----------
+    imarks = -np.ones(m, dtype=int)
+    for k in range(N):
+        s = int(starts[k] * sfabp)
+        e = min(int((starts[k] + T[k]) * sfabp), m)
+        ts = int(Ts[k] * sfabp)
+        if e - s < 4:
+            continue
+
+        # 0 : pied = minimum autour du début du battement
+        i0 = max(s - int(0.05 * sfabp), 0)
+        i1 = min(s + int(0.10 * sfabp), m)
+        foot = i0 + int(np.argmin(p[i0:i1]))
+        imarks[foot] = 0
+
+        # 1 : pic systolique = maximum pendant l'éjection
+        i1 = min(s + ts + int(0.03 * sfabp), m)
+        peak = s + int(np.argmax(p[s:i1]))
+        imarks[peak] = 1
+
+        # 2 et 3 : incisure (minimum local) puis onde dicrote (maximum qui suit)
+        if notch > 0:
+            nt = local_min(p, s + ts - int(0.03 * sfabp), s + ts + int(0.08 * sfabp))
+            if nt is not None:
+                imarks[nt] = 2
+                j1 = min(nt + int(0.12 * sfabp), m)
+                if j1 > nt + 1:
+                    imarks[nt + int(np.argmax(p[nt:j1]))] = 3
+
+    return (p, imarks)
+
+
+MARK_COLORS = ["#2878B5", "#D62728", "#2CA02C", "#9467BD"]
+MARK_LABELS = ["Diastolic (foot)", "Systolic peak", "Dicrotic notch", "Dicrotic wave"]
+
+
+def monitor_readings(t, p, imarks, window):
+    '''
+    Comme un moniteur : SYS/DIA (PAM), fréquence cardiaque, PPV et dP/dt max,
+    calculés uniquement sur la partie visible de la courbe.
+    Unités : mmHg, battements/min, % et mmHg/s.
+    PAM = (PAs + 2 PAd) / 3, formule du chapitre 6.3.3 (PAC6).
+    dP/dt max : pente ascensionnelle, normale ~1000 mmHg/s ;
+    < 850 = fraction d'éjection abaissée, < 440 = mortalité accrue.
+    '''
+    feet = np.where((imarks == 0) & (t <= window))[0]
+    peaks = np.where((imarks == 1) & (t <= window))[0]
+    if len(feet) < 2 or len(peaks) < 1:
+        return "ART   ---/---\n      (---)\nHR     -- /min\nPPV    -- %\ndP/dt  ---"
+
+    sys_v = np.mean(p[peaks])
+    dia_v = np.mean(p[feet])
+    pam = (sys_v + 2 * dia_v) / 3
+    hr = 60 / np.mean(np.diff(t[feet]))
+
+    # pression pulsée de chaque battement : pic - pied qui le précède
+    pp = []
+    for pk in peaks:
+        before = feet[feet < pk]
+        if len(before) > 0:
+            pp.append(p[pk] - p[before[-1]])
+    if len(pp) >= 2:
+        pp = np.array(pp)
+        ppv = 100 * (pp.max() - pp.min()) / ((pp.max() + pp.min()) / 2)
+        ppv_txt = f"{ppv:4.0f}"
+    else:
+        ppv_txt = "  --"
+
+    # dP/dt max sur la montée systolique (pied -> pic) de chaque battement visible
+    slopes = []
+    for pk in peaks:
+        before = feet[feet < pk]
+        if len(before) > 0 and pk - before[-1] >= 2:
+            seg = slice(before[-1], pk + 1)
+            slopes.append(np.max(np.diff(p[seg]) / np.diff(t[seg])))
+    dpdt_txt = f"{np.mean(slopes):5.0f}" if slopes else "  ---"
+
+    return (f"ART  {sys_v:3.0f}/{dia_v:<3.0f}\n"
+            f"      ({pam:3.0f})\n"
+            f"HR   {hr:4.0f} /min\n"
+            f"PPV  {ppv_txt} %\n"
+            f"dP/dt{dpdt_txt}")
+
+
+def main():
+    sfabp = 250
+    p, marks = abpsyn(sfabp=sfabp, N=6, seed=0)
+    t = np.arange(len(p)) / sfabp
+
+    fig, ax = plt.subplots(figsize=(16, 5))
+    ax.plot(t, p, color="#C0392B", linewidth=1.6, label="ABP")
+    for i in range(4):
+        idx = np.where(marks == i)[0]
+        ax.scatter(t[idx], p[idx], color=MARK_COLORS[i], s=25,
+                   zorder=5, label=MARK_LABELS[i])
+
+    ax.set_title("Synthetic Arterial Blood Pressure", fontsize=17,
+                 fontweight="bold", pad=15)
+    ax.set_xlabel("Time (seconds)", fontsize=12)
+    ax.set_ylabel("Pressure (mmHg)", fontsize=12)
+    ax.set_xlim(0, t[-1])
+    ax.set_ylim(40, 160)
+    ax.grid(color="#DDDDDD", linewidth=0.5)
+    ax.legend(loc="upper right", ncol=5)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+    plt.savefig("synthetic_ABP.png", dpi=300, bbox_inches="tight")
+
+
+def calc_N(hrmean, time_to_draw):
+    # quelques battements de plus pour remplir la fenêtre même si le cœur ralentit
+    return max(int(np.ceil(hrmean / 60 * time_to_draw * 1.3)) + 2, 3)
+
+
+def interactive_abp():
+
+    from matplotlib.widgets import Slider, Button, RadioButtons
+
+    # ----------------------------------
+    # Initial parameters (preset « Normal »)
+    # ----------------------------------
+
+    params = {
+        "time_to_draw": 8,
+        "sfabp": 250,
+        "rr_resp": 12,
+        "anoise": 0.0,
+        "seed": 0,
+        **get_preset("Normal"),
+    }
+    PRESET_KEYS = list(ABP_DEFAULTS.keys())     # curseurs modifiés par un preset
+
+    def generate():
+        p, marks = abpsyn(
+            sfabp=params["sfabp"],
+            N=calc_N(params["hrmean"], params["time_to_draw"]),
+            anoise=params["anoise"],
+            fresp=params["rr_resp"] / 60,
+            seed=int(params["seed"]),
+            **{k: params[k] for k in PRESET_KEYS},
         )
+        t = np.arange(len(p)) / params["sfabp"]
+        return t, p, marks
+
+    t, p, marks = generate()
+
+    # ----------------------------------
+    # Figure
+    # ----------------------------------
+
+    fig, ax = plt.subplots(figsize=(15, 9.5))
+    plt.subplots_adjust(left=0.08, bottom=0.55, right=0.78, top=0.92)
+    fig.suptitle("Interactive Arterial Blood Pressure Simulator",
+                 fontsize=18, fontweight="bold")
+
+    line, = ax.plot(t, p, color="#C0392B", linewidth=1.6)
+    ax.set_title("Synthetic invasive arterial pressure (ABP)")
+    ax.set_xlabel("Time (seconds)")
+    ax.set_ylabel("Pressure (mmHg)")
+    ax.grid(color="#DDDDDD", linewidth=0.5)
+
+    markers = []
+    for i in range(4):
+        idx = np.where(marks == i)[0]
+        markers.append(ax.scatter(t[idx], p[idx], color=MARK_COLORS[i],
+                                  s=25, zorder=5, label=MARK_LABELS[i]))
+    ax.legend(loc="upper right", ncol=4, fontsize=9)
+
+    # Affichage façon moniteur (rouge = pression artérielle, comme en réanimation)
+    monitor = fig.text(
+        0.81, 0.76, "", fontsize=15, family="monospace",
+        color="#FF4C4C", fontweight="bold",
+        bbox=dict(facecolor="black", edgecolor="#555555",
+                  boxstyle="round,pad=0.6"),
+    )
+
+    # ----------------------------------
+    # Sliders
+    # ----------------------------------
+
+    sliders = {}
+
+    def create_slider(name, label, position, minimum, maximum):
+        slider_ax = fig.add_axes(position)
+        sliders[name] = Slider(slider_ax, label, minimum, maximum,
+                               valinit=params[name])
+
+    left_col = [
+        ("time_to_draw", "Window (s)", 2, 30),
+        ("hrmean", "Heart rate (BPM)", 30, 180),
+        ("hrstd", "HR std (BPM)", 0, 10),
+        ("lfhfratio", "LF/HF ratio", 0.1, 3),
+        ("sys", "Systolic (mmHg)", 60, 220),
+        ("dia", "Diastolic (mmHg)", 20, 130),
+        ("ppv", "Resp. PPV (%)", 0, 40),
+        ("rr_resp", "Resp. rate (/min)", 6, 40),
+    ]
+    right_col = [
+        ("lvet", "LV ejection time (s)", 0.15, 0.5),
+        ("peakfrac", "Upstroke delay", 0.1, 0.8),
+        ("notch", "Dicrotic notch depth", 0, 1.5),
+        ("tau", "Diastolic decay RC (s)", 0.3, 4),
+        ("zc", "Aortic impedance Zc", 0, 0.3),
+        ("regurg", "Aortic regurgitation", 0, 1),
+        ("damping", "Line damping ζ", 0.05, 2),
+        ("fn", "Line natural freq (Hz)", 4, 40),
+        ("anoise", "Biological variability", 0, 5),
+    ]
+
+    step = 0.041
+    for row, (name, label, lo, hi) in enumerate(left_col):
+        create_slider(name, label, [0.15, 0.45 - row * step, 0.24, 0.024], lo, hi)
+    for row, (name, label, lo, hi) in enumerate(right_col):
+        create_slider(name, label, [0.57, 0.45 - row * step, 0.19, 0.024], lo, hi)
+
+    # ----------------------------------
+    # Update
+    # ----------------------------------
+
+    state = {"busy": False}   # suspend le rafraîchissement pendant un réglage groupé des curseurs
+
+    def redraw():
+        try:
+            t, p, marks = generate()
+            line.set_data(t, p)
+            for i in range(4):
+                idx = np.where(marks == i)[0]
+                markers[i].set_offsets(
+                    np.column_stack((t[idx], p[idx]))
+                    if len(idx) > 0 else np.empty((0, 2))
+                )
+            ax.set_xlim(0, params["time_to_draw"])
+            visible = p[t <= params["time_to_draw"]]
+            ax.set_ylim(max(0, visible.min() - 15), visible.max() + 25)
+            monitor.set_text(monitor_readings(t, p, marks,
+                                              params["time_to_draw"]))
+            fig.canvas.draw_idle()
+        except Exception as e:
+            print("ABP generation error:", e)
+
+    def update(value):
+        if state["busy"]:
+            return
+        for name in sliders:
+            params[name] = sliders[name].val
+        redraw()
+
+    for slider in sliders.values():
+        slider.on_changed(update)
+
+    def set_many(values):
+        state["busy"] = True
+        for name, v in values.items():
+            sliders[name].set_val(v)
+        state["busy"] = False
+        update(None)
+
+    # ----------------------------------
+    # Presets
+    # ----------------------------------
+
+    fig.text(0.81, 0.69, "Clinical presets", fontsize=11, fontweight="bold")
+    radio_ax = fig.add_axes([0.81, 0.17, 0.18, 0.51])
+    radio = RadioButtons(radio_ax, list(PRESETS.keys()))
+    for lbl in radio.labels:
+        lbl.set_fontsize(9)
+    # un preset remet à zéro tous les paramètres physiologiques (défauts + son écart)
+    radio.on_clicked(lambda label: set_many(get_preset(label)))
+
+    # ----------------------------------
+    # Buttons
+    # ----------------------------------
+
+    reset_button = Button(fig.add_axes([0.81, 0.04, 0.07, 0.05]), "Reset")
+
+    def reset(event):
+        state["busy"] = True
+        for s in sliders.values():
+            s.reset()
+        state["busy"] = False
+        radio.set_active(0)          # revient sur « Normal » (redessine via set_many)
+
+    reset_button.on_clicked(reset)
+
+    new_button = Button(fig.add_axes([0.89, 0.04, 0.09, 0.05]), "New beats")
+
+    def new_beats(event):
+        params["seed"] += 1
+        redraw()
+
+    new_button.on_clicked(new_beats)
+
+    redraw()
+    plt.show()
+
+
+if __name__ == "__main__":
+    interactive_abp()
