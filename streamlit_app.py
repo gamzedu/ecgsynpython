@@ -1,6 +1,7 @@
 import math
 import streamlit as st
 import numpy as np
+from matplotlib.figure import Figure
 from scipy.fft import ifft
 from scipy import signal
 import scipy.integrate as integrate
